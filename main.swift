@@ -2,12 +2,21 @@ import AppKit
 import AVFoundation
 
 // ===== EINSTELLUNGEN =====
-let hotkeyCode: UInt16 = 61          // rechte Option-Taste
-let hotkeyMask: UInt = 0x40          // passendes Bit zur rechten Option-Taste
+// Taste und Countdown wählst du im Menü, hier stehen Auswahl und Startwerte
+let hotkeys: [(name: String, code: Int, mask: UInt)] = [
+    ("Rechte Option ⌥", 61, 0x40),
+    ("Linke Option ⌥",  58, 0x20),
+    ("Rechte Command ⌘", 54, 0x10),
+    ("Rechte Control ⌃", 62, 0x2000),
+    ("Linke Control ⌃",  59, 0x1),
+    ("Rechte Shift ⇧",   60, 0x4),
+    ("fn",               63, 0x800000)
+]
+let delays = [0, 3, 5, 10, 15, 30]   // Sekunden bis Enter, 0 = kein Enter
+let defaultHotkey = 61
+let defaultDelay = 10
 let holdSeconds = 0.4                // länger gehalten = Loslassen beendet
 let language = "de"
-let autoEnter = true
-let enterDelay = 10                  // Sekunden bis Enter
 // =========================
 
 final class App: NSObject, NSApplicationDelegate {
@@ -22,12 +31,49 @@ final class App: NSObject, NSApplicationDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let wav = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("diktat.wav")
 
+    let store = UserDefaults.standard
+    var hotkeyCode: Int { store.integer(forKey: "hotkey") }
+    var enterDelay: Int { store.integer(forKey: "delay") }
+
     func show(_ text: String) { item.button?.title = text }
 
-    func applicationDidFinishLaunching(_ note: Notification) {
+    func submenu(_ title: String, _ entries: [(String, Int)], _ selected: Int, _ action: Selector) -> NSMenuItem {
+        let sub = NSMenu()
+        for (name, value) in entries {
+            let entry = NSMenuItem(title: name, action: action, keyEquivalent: "")
+            entry.target = self
+            entry.tag = value
+            entry.state = value == selected ? .on : .off
+            sub.addItem(entry)
+        }
+        let parent = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        parent.submenu = sub
+        return parent
+    }
+
+    func buildMenu() {
         let menu = NSMenu()
+        menu.addItem(submenu("Taste", hotkeys.map { ($0.name, $0.code) }, hotkeyCode, #selector(chooseHotkey(_:))))
+        menu.addItem(submenu("Countdown", delays.map { ($0 == 0 ? "Aus (kein Enter)" : "\($0) Sekunden", $0) },
+                             enterDelay, #selector(chooseDelay(_:))))
+        menu.addItem(.separator())
         menu.addItem(withTitle: "Diktat beenden", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         item.menu = menu
+    }
+
+    @objc func chooseHotkey(_ sender: NSMenuItem) {
+        store.set(sender.tag, forKey: "hotkey")
+        buildMenu()
+    }
+
+    @objc func chooseDelay(_ sender: NSMenuItem) {
+        store.set(sender.tag, forKey: "delay")
+        buildMenu()
+    }
+
+    func applicationDidFinishLaunching(_ note: Notification) {
+        store.register(defaults: ["hotkey": defaultHotkey, "delay": defaultDelay])
+        buildMenu()
         AVCaptureDevice.requestAccess(for: .audio) { _ in }
         let prompt = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
         _ = AXIsProcessTrustedWithOptions([prompt: true] as CFDictionary)
@@ -53,8 +99,9 @@ final class App: NSObject, NSApplicationDelegate {
             if event.type == .keyDown && state == .recording { discard() }
             return
         }
-        guard event.keyCode == hotkeyCode else { return }
-        if event.modifierFlags.rawValue & hotkeyMask != 0 {       // gedrückt
+        guard Int(event.keyCode) == hotkeyCode,
+              let key = hotkeys.first(where: { $0.code == hotkeyCode }) else { return }
+        if event.modifierFlags.rawValue & key.mask != 0 {       // gedrückt
             if state == .idle { start() } else if state == .recording { stop() }
         } else if state == .recording && Date().timeIntervalSince(pressed) >= holdSeconds {
             stop()                                                // losgelassen
@@ -155,7 +202,7 @@ final class App: NSObject, NSApplicationDelegate {
                 board.setString(old, forType: .string)
             }
             self.finish("🎙")
-            if autoEnter { self.startCountdown() }
+            if self.enterDelay > 0 { self.startCountdown() }
         }
     }
 
