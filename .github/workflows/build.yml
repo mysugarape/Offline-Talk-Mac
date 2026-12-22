@@ -1,0 +1,53 @@
+name: Diktat bauen
+
+env:
+  MODEL: small              # "base" ist schneller, "small" genauer
+  WHISPER_VERSION: v1.7.6
+
+on: workflow_dispatch
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: whisper.cpp bauen und Modell laden
+        run: |
+          git clone --depth 1 --branch "$WHISPER_VERSION" https://github.com/ggml-org/whisper.cpp.git
+          cd whisper.cpp
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0 \
+            -DBUILD_SHARED_LIBS=OFF -DGGML_METAL=OFF -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF
+          cmake --build build -j --config Release
+          sh models/download-ggml-model.sh "$MODEL"
+
+      - name: App zusammensetzen
+        run: |
+          APP=Diktat.app/Contents
+          mkdir -p $APP/MacOS $APP/Resources
+          swiftc -O -target x86_64-apple-macos12.0 main.swift -o $APP/MacOS/Diktat
+          cp whisper.cpp/build/bin/whisper-cli $APP/Resources/
+          cp "whisper.cpp/models/ggml-$MODEL.bin" $APP/Resources/model.bin
+          cat > $APP/Info.plist <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <plist version="1.0"><dict>
+            <key>CFBundleExecutable</key><string>Diktat</string>
+            <key>CFBundleIdentifier</key><string>local.diktat</string>
+            <key>CFBundleName</key><string>Diktat</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>1.0</string>
+            <key>LSMinimumSystemVersion</key><string>12.0</string>
+            <key>LSUIElement</key><true/>
+            <key>NSMicrophoneUsageDescription</key><string>Für das Diktat.</string>
+          </dict></plist>
+          PLIST
+          codesign --force --deep -s - Diktat.app
+          ditto -c -k --keepParent Diktat.app Diktat.zip
+
+      - name: Download bereitstellen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "build-${{ github.run_number }}" Diktat.zip --title "Diktat ${{ github.run_number }}" --notes "Intel, ab macOS 12"
