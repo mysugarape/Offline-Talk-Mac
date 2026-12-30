@@ -14,13 +14,15 @@ let hotkeys: [(name: String, code: Int, mask: UInt)] = [
 ]
 let delays = [0, 3, 5, 10, 15, 30]   // Sekunden bis Enter, 0 = kein Enter
 let defaultHotkey = 61
+let spots = ["Mikrofon Start", "Mikrofon Stopp", "Textfeld"]   // für freebuff
 let defaultDelay = 10
+let defaultWebHotkey = 54              // rechte Command: Diktat von freebuff
 let holdSeconds = 0.4                // länger gehalten = Loslassen beendet
 let language = "de"
 // =========================
 
 final class App: NSObject, NSApplicationDelegate {
-    enum State { case idle, recording, busy }
+    enum State { case idle, recording, web, busy }
 
     var state = State.idle
     var pressed = Date()
@@ -33,6 +35,7 @@ final class App: NSObject, NSApplicationDelegate {
 
     let store = UserDefaults.standard
     var hotkeyCode: Int { store.integer(forKey: "hotkey") }
+    var webHotkey: Int { store.integer(forKey: "webHotkey") }
     var enterDelay: Int { store.integer(forKey: "delay") }
 
     func show(_ text: String) { item.button?.title = text }
@@ -53,16 +56,36 @@ final class App: NSObject, NSApplicationDelegate {
 
     func buildMenu() {
         let menu = NSMenu()
-        menu.addItem(submenu("Taste", hotkeys.map { ($0.name, $0.code) }, hotkeyCode, #selector(chooseHotkey(_:))))
+        let keys = hotkeys.map { ($0.name, $0.code) }
+        menu.addItem(submenu("Taste lokales Diktat", keys, hotkeyCode, #selector(chooseHotkey(_:))))
+        menu.addItem(submenu("Taste freebuff-Diktat", keys, webHotkey, #selector(chooseWebHotkey(_:))))
         menu.addItem(submenu("Countdown", delays.map { ($0 == 0 ? "Aus (kein Enter)" : "\($0) Sekunden", $0) },
                              enterDelay, #selector(chooseDelay(_:))))
+        menu.addItem(.separator())
+        for (index, spot) in spots.enumerated() {
+            let entry = NSMenuItem(title: "Position merken: \(spot)", action: #selector(learn(_:)), keyEquivalent: "")
+            entry.target = self
+            entry.tag = index
+            entry.state = store.array(forKey: spot) == nil ? .off : .on
+            menu.addItem(entry)
+        }
         menu.addItem(.separator())
         menu.addItem(withTitle: "Diktat beenden", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         item.menu = menu
     }
 
     @objc func chooseHotkey(_ sender: NSMenuItem) {
-        store.set(sender.tag, forKey: "hotkey")
+        setKey("hotkey", sender.tag, other: "webHotkey")
+    }
+
+    @objc func chooseWebHotkey(_ sender: NSMenuItem) {
+        setKey("webHotkey", sender.tag, other: "hotkey")
+    }
+
+    // Ist die Taste schon vergeben, werden die beiden getauscht
+    func setKey(_ name: String, _ code: Int, other: String) {
+        if store.integer(forKey: other) == code { store.set(store.integer(forKey: name), forKey: other) }
+        store.set(code, forKey: name)
         buildMenu()
     }
 
@@ -72,7 +95,7 @@ final class App: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ note: Notification) {
-        store.register(defaults: ["hotkey": defaultHotkey, "delay": defaultDelay])
+        store.register(defaults: ["hotkey": defaultHotkey, "webHotkey": defaultWebHotkey, "delay": defaultDelay])
         buildMenu()
         AVCaptureDevice.requestAccess(for: .audio) { _ in }
         let prompt = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
@@ -99,12 +122,83 @@ final class App: NSObject, NSApplicationDelegate {
             if event.type == .keyDown && state == .recording { discard() }
             return
         }
-        guard Int(event.keyCode) == hotkeyCode,
-              let key = hotkeys.first(where: { $0.code == hotkeyCode }) else { return }
-        if event.modifierFlags.rawValue & key.mask != 0 {       // gedrückt
-            if state == .idle { start() } else if state == .recording { stop() }
-        } else if state == .recording && Date().timeIntervalSince(pressed) >= holdSeconds {
-            stop()                                                // losgelassen
+        let code = Int(event.keyCode)
+        guard code == hotkeyCode || code == webHotkey,
+              let key = hotkeys.first(where: { $0.code == code }) else { return }
+        let down = event.modifierFlags.rawValue & key.mask != 0
+        let active: State = code == hotkeyCode ? .recording : .web
+        if down && state == .idle {
+            if active == .recording { start() } else { startWeb() }
+        } else if state == active && (down || Date().timeIntervalSince(pressed) >= holdSeconds) {
+            if active == .recording { stop() } else { stopWeb() }
+        }
+    }
+
+    func windowFrame() -> CGRect? {
+        guard let window = currentTarget()?.window else { return nil }
+        var position: CFTypeRef?
+        var size: CFTypeRef?
+        AXUIElementCopyAttributeValue(window, kAXPositionAttribute as CFString, &position)
+        AXUIElementCopyAttributeValue(window, kAXSizeAttribute as CFString, &size)
+        guard let p = position, let s = size else { return nil }
+        var origin = CGPoint.zero
+        var extent = CGSize.zero
+        AXValueGetValue(p as! AXValue, .cgPoint, &origin)
+        AXValueGetValue(s as! AXValue, .cgSize, &extent)
+        return CGRect(origin: origin, size: extent)
+    }
+
+    // Maus auf die Stelle halten, nach 5 Sekunden wird sie gespeichert
+    @objc func learn(_ sender: NSMenuItem) {
+        let spot = spots[sender.tag]
+        var left = 5
+        show("🎯 \(left)")
+        Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { timer in
+            left -= 1
+            self.show("🎯 \(left)")
+            if left > 0 { return }
+            timer.invalidate()
+            guard let frame = self.windowFrame(), let mouse = CGEvent(source: nil)?.location
+            else { return self.show("🎙 ❌") }
+            // gemessen von Fenstermitte und Unterkante
+            self.store.set([Double(mouse.x - frame.midX), Double(frame.maxY - mouse.y)], forKey: spot)
+            self.show("🎙 ✅")
+            self.buildMenu()
+        }
+    }
+
+    @discardableResult
+    func click(_ spot: String) -> Bool {
+        guard let offset = store.array(forKey: spot) as? [Double], let frame = windowFrame(),
+              let mouse = CGEvent(source: nil)?.location else { return false }
+        let point = CGPoint(x: frame.midX + CGFloat(offset[0]), y: frame.maxY - CGFloat(offset[1]))
+        for type in [CGEventType.leftMouseDown, .leftMouseUp] {
+            let event = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: .left)
+            event?.flags = []
+            event?.post(tap: .cghidEventTap)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { CGWarpMouseCursorPosition(mouse) }
+        return true
+    }
+
+    func startWeb() {
+        cancelEnter()
+        guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier?.hasPrefix("com.operasoftware") == true
+        else { return }
+        target = currentTarget()
+        pressed = Date()
+        guard click(spots[0]) else { return show("🎙 🎯?") }
+        state = .web
+        show("🌐")
+    }
+
+    func stopWeb() {
+        state = .busy
+        if sameWindow() && !click(spots[1]) { click(spots[0]) }
+        // kurz warten, damit der eigene Klick den Countdown nicht abbricht
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            self.finish("🎙")
+            if self.enterDelay > 0 { self.startCountdown(focusField: true) }
         }
     }
 
@@ -206,15 +300,17 @@ final class App: NSObject, NSApplicationDelegate {
         }
     }
 
-    func startCountdown() {
+    func startCountdown(focusField: Bool = false) {
         var left = enterDelay
         show("⏎ \(left)")
         countdown = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
             left -= 1
             self.show("⏎ \(left)")
             if left > 0 { return }
-            if self.sameWindow() { self.press(36) }               // Enter
             self.cancelEnter()
+            guard self.sameWindow() else { return }
+            if focusField { self.click(spots[2]) }                // Cursor zurück ins Feld
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self.press(36) }   // Enter
         }
     }
 
